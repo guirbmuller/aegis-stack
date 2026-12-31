@@ -1,0 +1,35 @@
+name: Recheck the full stack against the hearing changes
+on:
+  push:
+    branches: [checks/hearing-everything-2666]
+permissions:
+  contents: read
+env:
+  UV_LINK_MODE: "copy"
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 19
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Apply the patch to 9feaaae72
+        run: |
+          git init -q source
+          git -C source fetch -q --depth=1 https://github.com/lbedner/aegis-stack.git 9feaaae72e6086338cc1170fd630bdfeae62e1e0
+          git -C source checkout -q --detach FETCH_HEAD
+          git -C source apply --index ../change.patch
+          test "$(git -C source write-tree)" = "a4e744df14e3acad8378ebf2ba485fa1ad8f0fe4"
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+        with:
+          enable-cache: false
+      - name: Set up Python and the CLI
+        working-directory: source
+        run: |
+          uv python install 3.11
+          uv sync --all-extras
+      - name: Validate everything
+        working-directory: source
+        run: uv run pytest "tests/cli/test_stack_validation.py::test_stack_full_validation[everything]" -v -m slow --tb=short

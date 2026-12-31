@@ -1,0 +1,245 @@
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index 37cd7e8..91d1364 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -158,6 +158,9 @@
+ 
+ ### Fixed
+ 
++- The inference overview and `inference status` show download progress while
++  the hearing server fetches its first model at startup.
++
+ - Meeting briefs and series themes now use the day the bot joined, as Runner
+   does. If the bot never joined, they keep the day it was asked to join.
+ 
+diff --git a/aegis/templates/copier-aegis-project/{{ project_slug }}/app/cli/inference.py b/aegis/templates/copier-aegis-project/{{ project_slug }}/app/cli/inference.py
+index 7bc01d6..d539f94 100644
+--- a/aegis/templates/copier-aegis-project/{{ project_slug }}/app/cli/inference.py	
++++ b/aegis/templates/copier-aegis-project/{{ project_slug }}/app/cli/inference.py	
+@@ -80,6 +80,8 @@ async def status() -> None:
+         said = theme.good if row.available else theme.warn
+         where = f" at {row.url}" if row.url else ""
+         said(f"{row.name} ({row.job}){where}")
++        if row.busy:
++            typer.echo(f"  State: {overview.DOWNLOADING}")
+         typer.echo(f"  Loaded: {overview.holds_said(row)}")
+         typer.echo(f"  Memory: {overview.memory_said(row)}")
+         typer.echo(f"  Used by: {overview.used_by_said(row)}")
+diff --git a/aegis/templates/copier-aegis-project/{{ project_slug }}/app/components/inference/overview.py b/aegis/templates/copier-aegis-project/{{ project_slug }}/app/components/inference/overview.py
+index 3d707c6..aae338d 100644
+--- a/aegis/templates/copier-aegis-project/{{ project_slug }}/app/components/inference/overview.py	
++++ b/aegis/templates/copier-aegis-project/{{ project_slug }}/app/components/inference/overview.py	
+@@ -48,6 +48,7 @@ CONTAINER = "Its container's memory."
+ NOTHING_REPORTED = "No engine reports its memory."
+ REPORTED = "Reported together"
+ STATES = {True: "Reachable", False: "Unreachable"}
++DOWNLOADING = "Downloading"
+ USERS = "app.services.ai.service"
+ DB = "app.core.db"
+ 
+@@ -101,6 +102,7 @@ class EngineRow(BaseModel):
+     name: str
+     job: str
+     available: bool
++    busy: str | None = absent()
+     url: str | None = absent()
+     loaded: list[LoadedModel] = Field(default_factory=list)
+     memory_bytes: int | None = absent()
+@@ -153,7 +155,9 @@ def loaded_said(model: LoadedModel) -> str:
+ 
+ 
+ def holds_said(row: EngineRow) -> str:
+-    """Every model a row holds, else that it holds none."""
++    """What the engine is fetching, or the models it holds."""
++    if row.busy:
++        return f"{row.name} {row.busy}"
+     return ", ".join(loaded_said(m) for m in row.loaded) or "Nothing"
+ 
+ 
+@@ -202,15 +206,18 @@ def speech_row(reading: speech_server.SpeechServerReading) -> EngineRow:
+     )
+ 
+ 
+-def _unreporting(engine: Engine, reading: Any, held: list[str]) -> EngineRow:
++def _unreporting(
++    engine: Engine, reading: Any, held: list[str], *, busy: str | None = None
++) -> EngineRow:
+     """A server that reports no memory, as its sampler last read it, with
+     the models it holds."""
+     return EngineRow(
+         **engine._asdict(),
+         available=reading.available,
+         url=reading.base_url,
++        busy=busy,
+         loaded=[LoadedModel(name=m) for m in held],
+-        memory_note=_note(reading.available, UNREPORTED),
++        memory_note=_note(reading.available or bool(busy), UNREPORTED),
+     )
+ 
+ 
+@@ -221,7 +228,9 @@ def mlx_audio_row(reading: speech_server.SpeechServerReading) -> EngineRow:
+ 
+ def hearing_row(reading: hearing_server.HearingServerReading) -> EngineRow:
+     """The hearing server: the models it has loaded."""
+-    return _unreporting(HEARING_ENGINE, reading, reading.loaded or [])
++    return _unreporting(
++        HEARING_ENGINE, reading, reading.loaded or [], busy=reading.busy
++    )
+ 
+ 
+ def embeddings_row(reading: embeddings_server.EmbeddingsServerReading) -> EngineRow:
+diff --git a/aegis/templates/copier-aegis-project/{{ project_slug }}/app/components/web_frontend/overseer_inference.py b/aegis/templates/copier-aegis-project/{{ project_slug }}/app/components/web_frontend/overseer_inference.py
+index 02e62e8..c2af076 100644
+--- a/aegis/templates/copier-aegis-project/{{ project_slug }}/app/components/web_frontend/overseer_inference.py	
++++ b/aegis/templates/copier-aegis-project/{{ project_slug }}/app/components/web_frontend/overseer_inference.py	
+@@ -70,7 +70,9 @@ def _row(row: overview.EngineRow) -> dict[str, Any]:
+     return {
+         "engine": {"label": row.name, "url": url},
+         "job": row.job,
+-        "state": status_cell(overview.STATES[row.available], tone),
++        "state": status_cell(overview.DOWNLOADING, "warn")
++        if row.busy
++        else status_cell(overview.STATES[row.available], tone),
+         "loaded": overview.holds_said(row),
+         "memory": overview.memory_said(row),
+         "used_by": overview.used_by_said(row),
+diff --git a/aegis/templates/copier-aegis-project/{{ project_slug }}/app/components/web_frontend/templates/pages/overseer/inference/_hearing_body.html b/aegis/templates/copier-aegis-project/{{ project_slug }}/app/components/web_frontend/templates/pages/overseer/inference/_hearing_body.html
+index f4e9053..3176486 100644
+--- a/aegis/templates/copier-aegis-project/{{ project_slug }}/app/components/web_frontend/templates/pages/overseer/inference/_hearing_body.html	
++++ b/aegis/templates/copier-aegis-project/{{ project_slug }}/app/components/web_frontend/templates/pages/overseer/inference/_hearing_body.html	
+@@ -17,6 +17,6 @@
+     {{ data_table([
+       {"key": "model", "label": "Model", "sort": True},
+       {"key": "state", "label": "State", "kind": "status", "sort": True},
+-    ], models, actions=row_actions, empty="It holds no hearing models yet: the first transcription downloads its model.", dense=True) }}
++    ], models, actions=row_actions, empty="The hearing server downloads its model when it starts.", dense=True) }}
+   </section>
+ </div>
+diff --git a/aegis/templates/copier-aegis-project/{{ project_slug }}/tests/cli/test_inference_cli.py b/aegis/templates/copier-aegis-project/{{ project_slug }}/tests/cli/test_inference_cli.py
+index f7349e4..f342401 100644
+--- a/aegis/templates/copier-aegis-project/{{ project_slug }}/tests/cli/test_inference_cli.py	
++++ b/aegis/templates/copier-aegis-project/{{ project_slug }}/tests/cli/test_inference_cli.py	
+@@ -358,6 +358,27 @@ def test_mlx_audio_without_its_host_says_where_it_comes_from(
+     assert "ai[voice]" in result.output
+ 
+ 
++def test_status_shows_the_first_hearing_download(
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    serve(monkeypatch)
++    first = {
++        "available": False,
++        "models": [],
++        "loaded": None,
++        "fetching": {PARAKEET: HALFWAY},
++    }
++    hearing(monkeypatch, HEARING_READY.model_copy(update=first))
++
++    result = invoke(["inference", "status"])
++
++    assert result.exit_code == 0, result.output
++    assert "State: Downloading" in result.output
++    assert (
++        f"Loaded: speaches is downloading its model ({HALFWAY_SAID})" in result.output
++    )
++
++
+ def test_status_lists_every_engine(monkeypatch: pytest.MonkeyPatch) -> None:
+     """``inference status`` shows each engine as Overseer's overview does,
+     and says where one reports no memory rather than print 0."""
+diff --git a/aegis/templates/copier-aegis-project/{{ project_slug }}/tests/components/test_inference_overview.py b/aegis/templates/copier-aegis-project/{{ project_slug }}/tests/components/test_inference_overview.py
+index 2880236..1da8c1a 100644
+--- a/aegis/templates/copier-aegis-project/{{ project_slug }}/tests/components/test_inference_overview.py	
++++ b/aegis/templates/copier-aegis-project/{{ project_slug }}/tests/components/test_inference_overview.py	
+@@ -22,6 +22,7 @@ from app.core import (
+ from app.core.config import settings
+ from tests._fake_ollama import (
+     EMBEDDINGS_READY,
++    HEARING_READY,
+     MLX_AUDIO_DOWN,
+     MLX_AUDIO_READY,
+     PARAKEET,
+@@ -36,6 +37,7 @@ from tests._fake_ollama import (
+     serve,
+     speaking,
+ )
++from tests._speech_server import HALFWAY, HALFWAY_SAID
+ 
+ 
+ class Used:
+@@ -150,11 +152,26 @@ async def test_the_hearing_server_is_a_row_with_what_it_holds_in_memory(
+ 
+     assert (row.name, row.job) == (hearing_server.NAME, overview.HEARING)
+     assert [m.name for m in row.loaded] == [PARAKEET]
++    assert row.busy is None
+     # speaches does not report its memory: said, never 0.
+     assert row.memory_bytes is None
+     assert row.memory_note == overview.UNREPORTED
+ 
+ 
++def test_hearing_row_reports_its_first_download_before_the_server_answers() -> None:
++    first = {
++        "available": False,
++        "models": [],
++        "loaded": None,
++        "fetching": {PARAKEET: HALFWAY},
++    }
++    row = overview.hearing_row(HEARING_READY.model_copy(update=first))
++
++    assert not row.available
++    assert row.busy == f"is downloading its model ({HALFWAY_SAID})"
++    assert row.memory_note == overview.UNREPORTED
++
++
+ async def test_the_embeddings_server_is_a_row_with_the_model_it_holds(
+     monkeypatch: pytest.MonkeyPatch,
+ ) -> None:
+diff --git a/aegis/templates/copier-aegis-project/{{ project_slug }}/tests/web/test_overseer_inference.py b/aegis/templates/copier-aegis-project/{{ project_slug }}/tests/web/test_overseer_inference.py
+index 6ff036a..91f21bd 100644
+--- a/aegis/templates/copier-aegis-project/{{ project_slug }}/tests/web/test_overseer_inference.py	
++++ b/aegis/templates/copier-aegis-project/{{ project_slug }}/tests/web/test_overseer_inference.py	
+@@ -26,16 +26,20 @@ from app.core import hearing_server, series, speech_server
+ from app.services.system.models import ComponentStatus, ComponentStatusType
+ from tests import _fake_splash
+ from tests._fake_ollama import (
++    HEARING_READY,
++    PARAKEET,
+     SERVING,
+     SPEECH_DOWN,
+     SPEECH_READY,
+     SPEECH_URL,
+     FakeClient,
++    hearing,
+     metered,
+     no_chat,
+     serve,
+     speaking,
+ )
++from tests._speech_server import HALFWAY, HALFWAY_SAID
+ from tests.web.dom import chart_json, figures, one, select, stat, table_text, text
+ from tests.web.overseer import frame_html, sent_events, sign_in, status_with
+ 
+@@ -121,6 +125,23 @@ def test_the_overview_is_a_row_per_engine(
+     assert SPEECH in {a.get("href") for a in links}
+ 
+ 
++def test_the_overview_shows_the_first_hearing_download(
++    signed_in: TestClient, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    first = {
++        "available": False,
++        "models": [],
++        "loaded": None,
++        "fetching": {PARAKEET: HALFWAY},
++    }
++    hearing(monkeypatch, HEARING_READY.model_copy(update=first))
++
++    row = _engines(_get(signed_in))[hearing_server.NAME]
++
++    assert row["State"] == "Downloading"
++    assert row["Loaded"] == f"speaches is downloading its model ({HALFWAY_SAID})"
++
++
+ def test_a_row_that_reports_no_memory_says_so_never_zero(
+     signed_in: TestClient, monkeypatch: pytest.MonkeyPatch
+ ) -> None:
