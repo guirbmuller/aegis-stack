@@ -1,0 +1,39 @@
+name: Verify hearing download progress in a generated app
+on:
+  push:
+    branches: [checks/hearing-2666]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 23
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Apply the patch to 9feaaae72
+        run: |
+          git init -q source
+          git -C source fetch -q --depth=1 https://github.com/lbedner/aegis-stack.git 9feaaae72e6086338cc1170fd630bdfeae62e1e0
+          git -C source checkout -q --detach FETCH_HEAD
+          git -C source apply ../change.patch
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: false
+      - name: Generate the inference app using the template
+        working-directory: source
+        run: |
+          uv python install 3.14
+          uv run --python 3.14 aegis init a2666 --dev --output-dir .. --no-interactive --yes --services 'ai[sqlite,voice]' --components 'database,htmx,inference[speaches]'
+      - name: Run the overview, Hearing, web and CLI tests
+        working-directory: a2666
+        run: |
+          uv run pytest -n 0 -q tests/components/test_inference_overview.py tests/web/test_overseer_inference.py tests/cli/test_inference_cli.py tests/web/test_overseer_inference_hearing.py --tb=short
+      - name: Check code style and types
+        working-directory: a2666
+        run: |
+          paths='app/components/inference/overview.py app/components/web_frontend/overseer_inference.py app/cli/inference.py tests/components/test_inference_overview.py tests/web/test_overseer_inference.py tests/cli/test_inference_cli.py'
+          uv run ruff check $paths
+          uv run ruff format --check $paths
+          uv run ty check $paths
